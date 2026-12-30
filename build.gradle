@@ -1,0 +1,259 @@
+//file:noinspection DependencyNotationArgument
+//file:noinspection GroovyAssignabilityCheck
+
+import groovy.json.JsonSlurper
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
+
+plugins {
+    id "java"
+    id "application"
+    id "org.wpilib.GradleRIO" version "2027.1-1.0-beta"
+    id "com.peterabeles.gversion" version "1.10"
+    id "idea"
+    id "com.diffplug.spotless" version "8.12.0"
+}
+
+// Register annotation-processor output (e.g. AdvantageKit *AutoLogged classes) with IntelliJ,
+// even if the directory doesn't exist yet at Gradle sync time (fresh clone, after `clean`, ...)
+idea {
+    module {
+        def generatedDir = tasks.named("compileJava").get().options.generatedSourceOutputDirectory.get().asFile
+        sourceDirs += generatedDir
+        generatedSourceDirs += generatedDir
+    }
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}
+
+def ROBOT_MAIN_CLASS = "frc.Main"
+
+enum RobotMode {
+    REAL,
+    SIM,
+    REPLAY,
+    DISABLED
+}
+
+final def robotModeFileText = file("src/main/java/frc/robot/constants/Constants.java").text
+final def modeMatcher = (robotModeFileText =~ /(?im)^\s*RobotMode\s+ROBOT_MODE\s*=\s*RobotMode\.(\w+)/)
+if (!modeMatcher.find()) {
+    throw new GradleException("Could not determine robot mode!")
+}
+
+final def robotModeName = modeMatcher.group(1).toUpperCase()
+def robotMode
+try {
+    robotMode = RobotMode.valueOf(robotModeName)
+} catch (final IllegalArgumentException e) {
+    final def modes = RobotMode.values()*.name()
+    throw new GradleException("Invalid robot mode: '${robotModeName}'\nValid modes: ${modes.join(', ')}", e)
+}
+
+final def displaySimGUI = robotMode != RobotMode.REPLAY
+println "Detected robot mode: ${robotMode}"
+
+// Prevent deployment unless running in REAL mode
+gradle.taskGraph.whenReady { graph ->
+    if (robotMode != RobotMode.REAL &&
+            graph.allTasks.any { it.name.toLowerCase().startsWith("deploy") }) {
+        throw new GradleException(
+                "Cannot deploy robot while ROBOT_MODE is set to ${robotMode}! " +
+                        "Set ROBOT_MODE to REAL before deploying."
+        )
+    }
+}
+
+// Simulation configuration (e.g. environment variables).
+wpi.sim.addGui().defaultEnabled = displaySimGUI
+wpi.sim.addDriverstation()
+
+// Define my targets (Systemcore) and artifacts (deployable files)
+// This is added by GradleRIO's backing project DeployUtils.
+deploy {
+    targets {
+        systemcore(getTargetTypeClass('Systemcore')) {
+            // Team number is loaded either from the .wpilib/wpilib_preferences.json
+            // or from command line. If not found an exception will be thrown.
+            // You can use getTeamOrDefault(team) instead of getTeamNumber if you
+            // want to store a team number in this file.
+            team = project.wpilib.getTeamNumber()
+            // Use the default systemcore host name. This must be called after setting team
+            // as happens on the line above
+            useDefaultSystemcoreHostName()
+            debug = project.wpilib.getDebugOrDefault(false)
+
+            artifacts {
+                // First part is artifact name, 2nd is artifact type
+                // getTargetTypeClass is a shortcut to get the class type using a string
+
+                wpilibJava(getArtifactTypeClass('WPILibJavaArtifact')) {
+                    // Set to true to use debug including JNI, which will drastically impact performance.
+                    debugJni = false
+                }
+
+                // Static files artifact
+                wpilibStaticFileDeploy(getArtifactTypeClass('FileTreeArtifact')) {
+                    files = project.fileTree('src/main/deploy')
+                    directory = '/home/systemcore/deploy'
+                    // Change to true to delete files on systemcore that no
+                    // longer exist in deploy directory of this project
+                    deleteOldFiles = false
+                }
+            }
+        }
+    }
+}
+
+def deployArtifact = deploy.targets.systemcore.artifacts.wpilibJava
+
+// Set to true to use debug for simulation including JNI
+wpi.java.runSimWithDebugJni = false
+
+// Set this to true to enable desktop support.
+//noinspection GroovyUnusedAssignment
+def includeDesktopSupport = true
+
+// Defining my dependencies. In this case, WPILib (+ friends), and vendor libraries.
+// Also defines JUnit 5.
+dependencies {
+    annotationProcessor wpi.java.deps.wpilibAnnotations()
+    implementation wpi.java.deps.wpilib()
+    implementation wpi.java.vendor.java()
+
+    systemcoreDebug wpi.java.deps.wpilibJniDebug(wpi.platforms.systemcore)
+    systemcoreDebug wpi.java.vendor.jniDebug(wpi.platforms.systemcore)
+
+    systemcoreRelease wpi.java.deps.wpilibJniRelease(wpi.platforms.systemcore)
+    systemcoreRelease wpi.java.vendor.jniRelease(wpi.platforms.systemcore)
+
+    nativeDebug wpi.java.deps.wpilibJniDebug(wpi.platforms.desktop)
+    nativeDebug wpi.java.vendor.jniDebug(wpi.platforms.desktop)
+    simulationDebug wpi.sim.enableDebug()
+
+    nativeRelease wpi.java.deps.wpilibJniRelease(wpi.platforms.desktop)
+    nativeRelease wpi.java.vendor.jniRelease(wpi.platforms.desktop)
+    simulationRelease wpi.sim.enableRelease()
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.1'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+
+    def akitJson = new JsonSlurper().parseText(new File(projectDir.getAbsolutePath() + "/vendordeps/AdvantageKit.json").text)
+    annotationProcessor "org.littletonrobotics.akit:akit-processor:$akitJson.version"
+}
+
+// Lets AdvantageKit prompt for a replay log path
+run {
+    standardInput = System.in
+}
+
+tasks.register('replayWatch', JavaExec) {
+    mainClass = "org.littletonrobotics.junction.ReplayWatch"
+    classpath = sourceSets.main.runtimeClasspath
+}
+
+// Gradle 9 removed Project.exec, so tasks need an injected ExecOperations
+interface InjectedExecOps {
+    @Inject
+    ExecOperations getExecOps()
+}
+
+// Create commit with working changes on event branches
+tasks.register('eventDeploy') {
+    def execOps = project.objects.newInstance(InjectedExecOps).execOps
+    def isDeploying = gradle.startParameter.taskNames.any { it.toLowerCase().contains('deploy') }
+
+    doLast {
+        if (isDeploying) {
+            def branchPrefix = "event"
+            def branch = 'git branch --show-current'.execute(null, projectDir).text.trim()
+            def commitMessage = "Update at '${new Date().toString()}'"
+
+            if (branch.startsWith(branchPrefix)) {
+                execOps.exec {
+                    workingDir(projectDir)
+                    executable 'git'
+                    args 'add', '-A'
+                }
+                def commitResult = execOps.exec {
+                    workingDir(projectDir)
+                    executable 'git'
+                    args 'commit', '-m', commitMessage
+                    ignoreExitValue = true
+                }
+
+                if (commitResult.exitValue == 0) {
+                    println "Committed to branch: '$branch'"
+                    println "Commit message: '$commitMessage'"
+                } else {
+                    println "Nothing committed, see the git output above"
+                }
+            } else {
+                println "Not on an event branch, skipping commit"
+            }
+        } else {
+            println "Not running deploy task, skipping commit"
+        }
+    }
+}
+createVersionFile.dependsOn(eventDeploy)
+
+test {
+    useJUnitPlatform()
+    systemProperty 'junit.jupiter.extensions.autodetection.enabled', 'true'
+    testLogging {
+        events 'failed'
+        exceptionFormat = 'full'
+    }
+}
+
+application.mainClass = ROBOT_MAIN_CLASS
+
+deployArtifact.configureApplication(application)
+wpi.java.configureApplication(application)
+wpi.java.configureTestTasks(test)
+
+jar {
+    from('src') { into 'backup/src' }
+    from('vendordeps') { into 'backup/vendordeps' }
+    from('build.gradle') { into 'backup' }
+}
+
+// Configure string concat to always inline compile
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs.add '-XDstringConcat=inline'
+}
+
+// Check the docs that exist (broken links, bad HTML, @param names that don't match) but don't require them:
+// constants and getters whose names already say what they are don't need a comment
+tasks.withType(Javadoc).configureEach {
+    options.addBooleanOption('Xdoclint:all,-missing', true)
+}
+
+spotless {
+    // Formatting is checked by CI, not by `./gradlew build`
+    enforceCheck = false
+
+    java {
+        target "src/**/*.java"
+        targetExclude "src/main/java/frc/robot/constants/BuildConstants.java"
+        toggleOffOn()
+        googleJavaFormat("2.0.0").aosp()
+        removeUnusedImports()
+        trimTrailingWhitespace()
+        endWithNewline()
+    }
+}
+
+project.compileJava.dependsOn(createVersionFile)
+gversion {
+    srcDir       = "src/main/java/"
+    classPackage = "frc.robot.constants"
+    className    = "BuildConstants"
+    dateFormat   = "yyyy-MM-dd HH:mm:ss z"
+    timeZone     = "America/New_York"
+    indent       = "  "
+}
